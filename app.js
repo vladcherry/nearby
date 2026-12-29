@@ -248,7 +248,21 @@ async function keepAwake() {
     lock = l; l.onrelease = () => { if (lock === l) lock = null; };
   } catch { /* wake lock is optional */ }
 }
-function stopVoice() { utter = null; synth?.cancel(); }
+// Cancel only when needed: on Android an utterance queued right after cancel() may be dropped.
+function stopVoice() { utter = null; if (synth?.speaking || synth?.pending) synth.cancel(); }
+const VOICE_REGIONS = { en: 'en-US', uk: 'uk-UA', ru: 'ru-RU', es: 'es-ES' };
+function pickVoice(lang) {
+  const tag = v => v.lang.replace('_', '-').toLowerCase(), region = VOICE_REGIONS[lang]?.toLowerCase();
+  const voices = synth.getVoices().filter(v => tag(v).split('-')[0] === lang);
+  return voices.find(v => tag(v) === region) || voices[0];
+}
+function voiceFailed(u, code) {
+  if (utter !== u) return;
+  utter = null; setPlaying(false);
+  if (code === 'interrupted' || code === 'canceled') return; // another app took over the speech engine
+  $('voiceNote').textContent = code === 'not-allowed' ? T.voiceBlocked
+    : /^(language|voice|synthesis)-unavailable$/.test(code) ? T.noVoice : T.voiceFail;
+}
 function speak() {
   stopVoice();
   if (idx >= parts.length) {
@@ -256,12 +270,22 @@ function speak() {
     idx = 0; mark(-1); setPlaying(false); return;
   }
   const u = new SpeechSynthesisUtterance(parts[idx]);
-  const v = synth.getVoices().find(x => x.lang.toLowerCase().split(/[-_]/)[0] === voiceLang);
-  u.lang = v ? v.lang.replace('_', '-') : voiceLang;
+  const v = pickVoice(voiceLang);
+  let started = false;
+  u.lang = v ? v.lang.replace('_', '-') : VOICE_REGIONS[voiceLang] || voiceLang;
   if (v) u.voice = v;
-  u.onend = () => { if (utter === u && playing) { idx++; speak(); } };
-  u.onerror = () => { if (utter === u) { utter = null; setPlaying(false); $('note').textContent = T.noVoice; } };
-  utter = u; mark(idx); synth.speak(u);
+  const silent = () => voiceFailed(u, v ? 'no-start' : 'voice-unavailable');
+  u.onend = () => {
+    if (!started) silent(); // without a matching voice some browsers finish at once, with no sound and no error
+    else if (utter === u && playing) { idx++; speak(); }
+  };
+  u.onstart = () => { started = true; if (utter === u) $('voiceNote').textContent = ''; };
+  u.onerror = e => voiceFailed(u, e.error);
+  utter = u; mark(idx);
+  if (synth.paused) synth.resume();
+  synth.speak(u);
+  // Some browsers drop an utterance without firing any event.
+  setTimeout(() => { if (!started && !synth.speaking && !synth.pending) silent(); }, 1500);
 }
 function mark(i) {
   spans.forEach((s, n) => s.classList.toggle('on', n === i));
@@ -269,7 +293,8 @@ function mark(i) {
   if (s) $('text').scrollTop = s.offsetTop - $('text').offsetTop - 40;
 }
 function play() {
-  if (!synth) { $('note').textContent = T.noVoice; return; }
+  $('voiceNote').textContent = synth ? '' : T.noVoice;
+  if (!synth) return;
   setPlaying(true); speak();
 }
 function pause() { setPlaying(false); stopVoice(); } // native pause() is unreliable on Android

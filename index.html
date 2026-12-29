@@ -43,6 +43,7 @@ li{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px sol
 #text{max-height:36vh;overflow:auto;margin:10px 0}
 #text span.on{background:var(--mark);color:var(--mark-ink)}
 #note{color:var(--dim);font-size:14px}
+#voiceNote{font-size:15px;font-weight:600}
 .links{display:flex;flex-wrap:wrap;gap:0 18px}
 .links button{border:0;background:none;padding:10px 0;text-decoration:underline}
 .links a{color:inherit;padding:10px 0}
@@ -72,6 +73,7 @@ dialog a{color:inherit}
   <div class="head"><button class="play" id="toggle"></button><div class="name" id="pName"></div><button class="close" id="close">✕</button></div>
   <div id="text"></div>
   <div id="note" role="status"></div>
+  <div id="voiceNote" role="alert"></div>
   <div class="links"><a id="wiki" target="_blank" rel="noopener" data-t="article"></a><a id="route" target="_blank" rel="noopener" data-t="route"></a><button id="retell" data-t="retell"></button></div>
 </div></section>
 <dialog id="settings"><form method="dialog">
