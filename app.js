@@ -42,7 +42,24 @@ async function getJson(url, opt = {}, ms = 20000) {
     return await r.json();
   } finally { clearTimeout(t); }
 }
-const wikiApi = (lang, params) => getJson(`https://${lang}.wikipedia.org/w/api.php?` + new URLSearchParams({ action: 'query', format: 'json', formatversion: 2, origin: '*', ...params }));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Wikipedia rejects bursts of geosearch requests ("Search is currently too busy"), so back off and retry.
+async function wikiApi(lang, params) {
+  for (let i = 0; ; i++) {
+    let error;
+    try {
+      const d = await wikiFetch(lang, params);
+      if (!d.error) return d;
+      error = new Error(d.error.info);
+    } catch (e) {
+      if (e.status !== 429 && !(e.status >= 500)) throw e;
+      error = e;
+    }
+    if (i === 3) throw error;
+    await sleep(700 * 2 ** i + Math.random() * 400);
+  }
+}
+const wikiFetch = (lang, params) => getJson(`https://${lang}.wikipedia.org/w/api.php?` + new URLSearchParams({ action: 'query', format: 'json', formatversion: 2, origin: '*', ...params }));
 
 // ---------- data sources ----------
 async function wikiNear(lang, r) {
@@ -50,7 +67,6 @@ async function wikiNear(lang, r) {
   let cont = {};
   for (let i = 0; i < 6; i++) {
     const d = await wikiApi(lang, { generator: 'geosearch', ggscoord: `${pos.lat}|${pos.lon}`, ggsradius: r, ggslimit: limit, prop: 'coordinates|info|description|pageprops', ppprop: 'wikibase_item', colimit: 'max', ...cont });
-    if (d.error) throw new Error(d.error.info);
     for (const p of d.query?.pages || []) pages.set(p.pageid, Object.assign(pages.get(p.pageid) || {}, p));
     if (!d.continue) break;
     cont = d.continue;
@@ -79,12 +95,26 @@ async function osmNear(r) {
     return { id: t.wikidata || `osm:${e.type}/${e.id}`, name: t['name:' + cfg.lang] || t.name, desc: t['description:' + cfg.lang] || kind, lat: c.lat, lon: c.lon, articles: w ? [{ lang: w[1], title: w[2], length: 0 }] : [] };
   }).filter(p => p.name && Number.isFinite(p.lat) && Number.isFinite(p.lon));
 }
+const norm = s => s.normalize('NFD').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+// Edit-distance similarity: matches spellings such as "Villa romana" and "Vila Romana".
+function similar(a, b) {
+  if (a === b) return true;
+  const max = Math.max(a.length, b.length);
+  if (max < 6 || Math.abs(a.length - b.length) > max / 4) return false;
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length] <= max / 4;
+}
 function addOsm(base, extra) {
-  const out = [...base], ids = new Set(base.map(p => p.id)), norm = s => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+  const out = [...base], ids = new Set(base.map(p => p.id));
   for (const p of extra) {
     if (ids.has(p.id)) continue;
     const n = norm(p.name);
-    const dup = out.some(o => distance(o, p) < 200 && (norm(o.name) === n || o.articles.some(a => norm(a.title) === n)));
+    const dup = out.some(o => distance(o, p) < 200 && [o.name, ...o.articles.map(a => a.title)].some(t => similar(norm(t), n)));
     if (!dup) { ids.add(p.id); out.push(p); }
   }
   return out;
@@ -94,17 +124,28 @@ function addOsm(base, extra) {
 async function load() {
   const id = ++loadId, r = radius;
   message = T.loading; render();
-  const settled = await Promise.allSettled(wikiLangs().map(l => wikiNear(l, r)));
+  const langs = wikiLangs(), results = [], queue = langs.map((lang, i) => ({ lang, i }));
+  let wiki = [];
+  const work = async () => {
+    for (let job; (job = queue.shift()) && id === loadId;) {
+      try { results[job.i] = await wikiNear(job.lang, r); } catch (e) { console.warn(`Wikipedia (${job.lang}) failed:`, e.message); continue; }
+      if (id !== loadId) return;
+      wiki = mergeWiki(results.filter(Boolean)); // keeps language preference order
+      if (wiki.length) { places = wiki; render(); }
+    }
+  };
+  await Promise.all([work(), work()]);
   if (id !== loadId) return;
-  const ok = settled.filter(s => s.status === 'fulfilled').map(s => s.value);
+  const ok = results.filter(Boolean);
   if (!ok.length) {
     const last = store.get('last');
-    if (last && !places.length) { places = last.places; loadedRadius = 0; }
-    message = places.length ? T.offline : T.loadFail;
+    if (last && !places.length) places = last.places;
+    loadedRadius = 0; message = places.length ? T.offline : T.loadFail;
     render(); return;
   }
-  const wiki = mergeWiki(ok);
-  places = wiki; loadedRadius = r; truncated = ok.some(s => s.full); message = ''; render();
+  places = wiki; truncated = ok.some(s => s.full); message = '';
+  loadedRadius = ok.length === langs.length ? r : 0; // an incomplete result is reloaded on the next change
+  render();
   try {
     const osm = await osmNear(r);
     if (id !== loadId) return;
