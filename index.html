@@ -50,7 +50,7 @@ li{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px sol
 dialog{width:min(92vw,480px);max-height:88vh;overflow:auto;border:0;border-radius:12px;background:var(--bg);color:var(--ink);padding:20px}
 dialog::backdrop{background:#0008}
 dialog h2{margin:0 0 12px;font-size:20px}
-dialog label{display:block;margin-top:14px;font-weight:600}
+dialog label,dialog h3{display:block;margin:14px 0 0;font-size:inherit;font-weight:600}
 progress{width:100%;margin-top:8px;accent-color:var(--sign)}
 dialog input,dialog select{width:100%;min-height:46px;margin-top:4px;padding:8px 10px;border:1.5px solid var(--dim);border-radius:8px;background:var(--bg)}
 dialog p{margin:4px 0 0;color:var(--dim);font-size:15px}
@@ -80,7 +80,7 @@ dialog a{color:inherit}
   <h2 data-t="settings"></h2>
   <label for="lang" data-t="langLabel"></label><select id="lang"></select>
   <p data-t="langHint"></p>
-  <label for="model" data-t="modelLabel"></label><select id="model"></select>
+  <h3 id="modelName"></h3>
   <p id="modelState" role="status"></p>
   <progress id="bar" max="1" value="0" hidden></progress>
   <button class="wide" id="modelBtn" type="button"></button>

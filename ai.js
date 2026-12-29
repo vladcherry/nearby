@@ -1,67 +1,67 @@
-// On-device language model: download, load and streaming generation.
-export const MODELS = [
-  { id: 'Qwen3.5-2B', name: 'Qwen 3.5 2B', gb: 1.1, f16: 'Qwen3.5-2B-q4f16_1-MLC', f32: 'Qwen3.5-2B-q4f32_1-MLC' },
-  { id: 'gemma-3-1b', name: 'Gemma 3 1B', gb: 0.6, f16: 'gemma3-1b-it-q4f16_1-MLC' },
-  { id: 'gemma-4-e2b', name: 'Gemma 4 E2B', gb: 2.9, f16: 'gemma-4-E2B-it-q4f16_1-MLC', f32: 'gemma-4-E2B-it-q4f32_1-MLC' }
-];
+// On-device language model on the CPU: download, load and streaming generation. No WebGPU needed.
+export const MODEL = {
+  name: 'Gemma 3 1B', gb: 0.7,
+  url: 'https://huggingface.co/ggml-org/gemma-3-1b-it-qat-GGUF/resolve/c2531de7eec944fecd05bb2c23804c50d5a915c4/gemma-3-1b-it-qat-Q4_0.gguf'
+};
+// More threads spill over to the slow cores and make generation slower.
+const THREADS = Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
 
-let lib = null, engine = null, worker = null, loadedId = '', loading = null, abortLoad = null, tail = Promise.resolve();
+let manager = null, engine = null, loading = null, download = null, request = null, tail = Promise.resolve();
 
-const getLib = async () => lib || (lib = await import('./vendor/web-llm.js'));
-// All GitHub Pages projects of one user share an origin. IndexedDB keeps the model out of Cache Storage,
-// which service workers of sibling projects may clean up.
-const appConfig = l => ({ ...l.prebuiltAppConfig, cacheBackend: 'indexeddb' });
-
-async function variant(model) {
-  const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
-  if (!adapter) throw new Error('no-gpu');
-  const id = adapter.features.has('shader-f16') ? model.f16 : model.f32;
-  if (!id) throw new Error('unsupported');
-  return id;
+const getLib = () => import('./vendor/wllama/index.js');
+// Files are kept in the origin private file system, out of reach of other sites' service workers that clean Cache Storage.
+async function getManager() {
+  const l = await getLib();
+  l.DOWNLOAD_CONFIG.savePrefixEvery = 32 * 1024 * 1024; // phones close background tabs, so keep resume points close
+  return manager || (manager = new l.ModelManager({ allowOffline: true, logger: l.LoggerWithoutDebug }));
 }
-export async function isDownloaded(model) {
-  try { const l = await getLib(); return await l.hasModelInCache(await variant(model), appConfig(l)); } catch { return false; }
-}
-export async function load(model, onProgress = () => {}) {
-  const id = await variant(model);
-  if (loading) await loading.catch(() => {});
-  if (engine && loadedId === id) return;
-  loading = (async () => {
-    const l = await getLib();
-    unload();
-    worker = new Worker('ai-worker.js', { type: 'module' });
-    const cancelled = new Promise((_, reject) => {
-      abortLoad = () => reject(new Error('cancelled'));
-      worker.onerror = () => reject(new Error('worker failed'));
-    });
-    const e = new l.WebWorkerMLCEngine(worker, { appConfig: appConfig(l), initProgressCallback: r => onProgress(r.progress) });
-    await Promise.race([e.reload(id), cancelled]);
-    engine = e; loadedId = id;
-  })();
-  try { await loading; } catch (e) { unload(); throw e; } finally { loading = null; abortLoad = null; }
-}
-export function cancelLoad() { abortLoad?.(); }
-export function unload() { worker?.terminate(); worker = null; engine = null; loadedId = ''; }
+const findModel = async () => (await (await getManager()).getModels()).find(m => m.url === MODEL.url);
 
-export async function download(model, onProgress) {
-  await variant(model);
+export async function isDownloaded() {
+  try { return !!await findModel(); } catch { return false; }
+}
+export async function downloadModel(onProgress) {
+  const m = await getManager();
   await navigator.storage?.persist?.().catch(() => false);
   const e = await navigator.storage?.estimate?.().catch(() => null);
-  if (e?.quota && e.quota - e.usage < model.gb * 1.1e9) throw new Error('no-space');
-  await load(model, onProgress);
+  if (e?.quota && e.quota - e.usage < MODEL.gb * 1.1e9) throw new Error('no-space');
+  download = new AbortController();
+  const { signal } = download;
+  try {
+    await m.downloadModel(MODEL.url, { signal, progressCallback: p => onProgress(p.loaded / p.total) });
+  } catch (err) { throw signal.aborted ? new Error('cancelled') : err; } finally { download = null; }
 }
-export async function remove(model) {
-  const l = await getLib(), id = await variant(model);
-  if (loadedId === id) unload();
-  await l.deleteModelAllInfoInCache(id, appConfig(l));
+export function cancelDownload() { download?.abort(); }
+export async function remove() {
+  await unload();
+  await (await findModel())?.remove();
 }
 
-export function interrupt() { engine?.interruptGenerate(); }
+export function load() {
+  return loading || (loading = start().catch(e => { loading = null; throw e; }));
+}
+async function start() {
+  const l = await getLib(), file = await findModel();
+  if (!file) throw new Error('model not downloaded');
+  const e = new l.Wllama({ default: new URL('./vendor/wllama/wllama.wasm', import.meta.url).href }, { logger: l.LoggerWithoutDebug, suppressNativeLog: true });
+  try { await e.loadModel(file, { n_ctx: 2048, n_threads: THREADS, n_gpu_layers: 0, n_parallel: 1 }); } catch (err) { await e.exit().catch(() => {}); throw err; }
+  engine = e;
+}
+async function unload() {
+  await loading?.catch(() => {});
+  const e = engine;
+  engine = loading = null;
+  await e?.exit().catch(() => {});
+}
+
+export function interrupt() { request?.abort(); }
+// Messages should be in the story language: small models keep to it much better that way.
 // Calls onText with the whole cleaned text so far. Requests run strictly one after another.
 export function generate(messages, onText, isStale) {
   const run = tail.then(async () => {
     if (isStale()) throw new Error('stale');
-    const stream = await engine.chat.completions.create({ messages, stream: true, temperature: 0.4, max_tokens: 550, extra_body: { enable_thinking: false } });
+    request = new AbortController();
+    const stream = await engine.createChatCompletion({ messages, stream: true, temperature: 0.2, top_p: 0.9, max_tokens: 400, abortSignal: request.signal });
     let raw = '', reason = '';
     for await (const c of stream) {
       raw += c.choices[0]?.delta?.content || '';
@@ -74,4 +74,5 @@ export function generate(messages, onText, isStale) {
   tail = run.catch(() => {});
   return run;
 }
-const clean = s => s.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/[*#_`]/g, '').trimStart();
+// Drops markdown and an opening line such as "Here is the story:".
+const clean = s => s.replace(/[*#_`]/g, '').trimStart().replace(/^[^\n]{1,160}:\s*\n+/, '').replace(/[ \t]{2,}/g, ' ');
